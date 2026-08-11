@@ -3,11 +3,7 @@ import puppeteer from 'puppeteer-core';
 const CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const URL = 'http://localhost:5173/';
 
-const browser = await puppeteer.launch({
-  executablePath: CHROME,
-  headless: 'new',
-  args: ['--no-sandbox'],
-});
+const browser = await puppeteer.launch({ executablePath: CHROME, headless: 'new', args: ['--no-sandbox'] });
 
 async function clickByText(page, text) {
   await page.waitForFunction(
@@ -20,60 +16,40 @@ async function clickByText(page, text) {
   }, text);
 }
 
-// Pull the structured result the app already computed, straight off the DOM table,
-// plus keep the full ids so we can rebuild the true tree (no truncation guessing).
 async function readLatestTree(page) {
   return page.evaluate(() => {
     const container = [...document.querySelectorAll('div')].find(d => d.querySelector('table'));
     if (!container) return null;
-    const title = (container.querySelector('div')?.textContent ?? '').replace(/\s+/g, ' ').trim();
+    const summary = [...container.querySelectorAll('div')].map(d => d.textContent).join(' | ');
     const rows = [...container.querySelectorAll('tbody tr')].map(tr => {
       const td = [...tr.querySelectorAll('td')].map(c => c.textContent.trim());
-      return { step: td[0], expectedParent: td[1], recordedParent: td[2], ok: td[3].includes('✅') };
+      return { step: td[0], expected: td[1], recorded: td[2], result: td[3] };
     });
-    return { title, rows };
+    return { summary, rows };
   });
 }
 
-async function runMode(buttonText, label) {
+async function runScenario(buttonText, label) {
   const page = await browser.newPage();
-  const envelopes = [];
-  await page.setRequestInterception(true);
-  page.on('request', req => {
-    if (req.url().includes('teley.dev')) envelopes.push(req.postData() ?? '');
-    req.continue();
-  });
-  page.on('pageerror', e => console.log(`  [pageerror] ${e.message}`));
-
   await page.goto(URL, { waitUntil: 'networkidle0' });
   await clickByText(page, buttonText);
   await clickByText(page, 'traced flow');
-  await new Promise(r => setTimeout(r, 2000)); // flow: seq awaits + concurrent branches + generator
+  await new Promise(r => setTimeout(r, 2000));
   const tree = await readLatestTree(page);
-
   console.log(`\n=== ${label} ===`);
-  console.log(tree.title);
   for (const r of tree.rows) {
-    console.log(`  ${r.ok ? '✅' : '❌'}  ${r.step.padEnd(18)} expected=${r.expectedParent.padEnd(28)} recorded=${r.recordedParent}`);
+    console.log(`  ${r.result.padEnd(11)} ${r.step.padEnd(18)} expected=${r.expected}  recorded=${r.recorded}`);
   }
-
-  await new Promise(r => setTimeout(r, 2500)); // let SDK flush
-  const txns = envelopes.flatMap(b => [...b.matchAll(/"transaction":"([^"]+)"/g)].map(m => m[1]));
-  console.log(`  envelopes=${envelopes.length} transactions=${JSON.stringify(txns)}`);
+  const count = k => tree.rows.filter(r => r.result.includes(k)).length;
+  const summary = { correct: count('correct'), flattened: count('flattened'), misnested: count('mis-nested') };
+  console.log(`  -> ${JSON.stringify(summary)}`);
   await page.close();
-  return { tree, envelopeCount: envelopes.length, txns };
+  return summary;
 }
 
-const asyncRes = await runMode('AsyncContext.Variable', 'AsyncContext.Variable strategy');
-const stackRes = await runMode('stack fallback', 'stack fallback (SDK default)');
+const stack = await runScenario('1 ·', 'Stack (nesting on)');
+const flat = await runScenario('2 ·', 'Stack + flatten (Sentry default)');
+const acs = await runScenario('3 ·', 'AsyncContext.Variable');
 
 await browser.close();
-
-console.log('\nVERDICT ' + JSON.stringify({
-  asyncHealthy: /tree intact/.test(asyncRes.tree.title),
-  asyncCorrect: asyncRes.tree.rows.filter(r => r.ok).length + '/' + asyncRes.tree.rows.length,
-  stackHealthy: /tree intact/.test(stackRes.tree.title),
-  stackCorrect: stackRes.tree.rows.filter(r => r.ok).length + '/' + stackRes.tree.rows.length,
-  asyncEnvelopes: asyncRes.envelopeCount,
-  stackEnvelopes: stackRes.envelopeCount,
-}));
+console.log('\nVERDICT ' + JSON.stringify({ stack, flat, acs }));

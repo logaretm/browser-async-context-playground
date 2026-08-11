@@ -2,6 +2,7 @@
 // not re-surface them). @sentry/core is a transitive dep of @sentry/browser; we declare
 // it explicitly so the import resolves and versions stay pinned together.
 import {
+  getClient,
   getDefaultCurrentScope,
   getDefaultIsolationScope,
   setAsyncContextStrategy,
@@ -16,13 +17,41 @@ interface Scopes {
   isolationScope: Scope;
 }
 
-let installedMode: "asynccontext" | "stack" | null = null;
+/**
+ * The three scenarios the playground compares:
+ *  - stack        : built-in stack strategy, nesting ON. Mis-nests under concurrency.
+ *  - stack-flat   : stack strategy + parentSpanIsAlwaysRootSpan (the @sentry/browser
+ *                   DEFAULT today). Flattens everything under root: shallow but honest.
+ *  - asynccontext : AsyncContext.Variable strategy, nesting ON. Correct and deep.
+ */
+export type Scenario = "stack" | "stack-flat" | "asynccontext";
+
+export interface ScenarioInfo {
+  mode: Scenario;
+  label: string;
+  /** value of parentSpanIsAlwaysRootSpan applied for this scenario */
+  flatten: boolean;
+}
+
+const LABELS: Record<Scenario, string> = {
+  stack: "Stack strategy (nesting on)",
+  "stack-flat": "Stack + flatten to root (Sentry browser default today)",
+  asynccontext: "AsyncContext.Variable (proposed)",
+};
+
+let installedMode: Scenario | null = null;
 
 /**
- * The result of installing the strategy, surfaced to the UI so we can label traces.
+ * `parentSpanIsAlwaysRootSpan` is a client option, read fresh on every startSpan via
+ * `client.getOptions()`. getOptions() returns the live options object, so mutating it
+ * takes effect immediately without re-initializing Sentry. This is how we flip the
+ * Sentry browser workaround on and off between scenarios at runtime.
  */
-export interface InstallResult {
-  mode: "asynccontext" | "stack";
+function setFlatten(value: boolean): void {
+  const client = getClient();
+  if (client) {
+    (client.getOptions() as { parentSpanIsAlwaysRootSpan?: boolean }).parentSpanIsAlwaysRootSpan = value;
+  }
 }
 
 /**
@@ -32,7 +61,7 @@ export interface InstallResult {
  * (packages/deno/src/async.ts): every `als.run(store, fn)` becomes
  * `variable.run(store, fn)`, and `als.getStore()` becomes `variable.get()`.
  */
-export function installAsyncContextStrategy(): InstallResult {
+function installAsyncContextStrategy(): void {
   const scopeVar = new AsyncVariable<Scopes>({ name: "sentry.scopes" });
 
   function getScopes(): Scopes {
@@ -80,25 +109,34 @@ export function installAsyncContextStrategy(): InstallResult {
     getCurrentScope: () => getScopes().scope,
     getIsolationScope: () => getScopes().isolationScope,
   });
-
-  installedMode = "asynccontext";
-  return { mode: "asynccontext" };
 }
 
 /**
- * Install the stack fallback by clearing any custom strategy.
- *
- * Passing `undefined` makes `getAsyncContextStrategy` fall through to the built-in
- * stack strategy (the browser SDK's default today), which does NOT survive `await`.
- * This is the "before" side of the side-by-side comparison.
+ * Apply one of the three scenarios: sets the async-context strategy AND the
+ * `parentSpanIsAlwaysRootSpan` client option, then returns info for the UI.
  */
-export function installStackStrategy(): InstallResult {
-  setAsyncContextStrategy(undefined);
-  installedMode = "stack";
-
-  return { mode: "stack" };
+export function applyScenario(mode: Scenario): ScenarioInfo {
+  switch (mode) {
+    case "stack":
+      // Built-in stack strategy, nesting on -> mis-nests under concurrency.
+      setAsyncContextStrategy(undefined);
+      setFlatten(false);
+      break;
+    case "stack-flat":
+      // Stack strategy + the Sentry browser workaround -> flat but honest.
+      setAsyncContextStrategy(undefined);
+      setFlatten(true);
+      break;
+    case "asynccontext":
+      // AsyncContext.Variable strategy, nesting on -> correct and deep.
+      installAsyncContextStrategy();
+      setFlatten(false);
+      break;
+  }
+  installedMode = mode;
+  return { mode, label: LABELS[mode], flatten: mode === "stack-flat" };
 }
 
-export function getInstalledMode(): "asynccontext" | "stack" | null {
+export function getInstalledMode(): Scenario | null {
   return installedMode;
 }
