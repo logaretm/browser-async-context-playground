@@ -18,6 +18,29 @@ compares that to the parent the SDK actually recorded. Result: the AsyncContext 
 keeps the whole tree intact (9/9); the stack fallback mis-nests the concurrent branches
 (7/9).
 
+## What it shows
+
+The same flow, sent to [teley](https://teley.dev) (`bunx teley-cli --local`) once per
+scenario. Watch the concurrent section: `par.A.child` and `par.B.child` should each sit
+under their own branch.
+
+**1. Stack strategy, nesting on: mis-nested (7/9).** The two branches overwrite each
+other's active span, so `par.B` is recorded under `par.A` and `par.A.child` under
+`par.B.child`. The tree looks deep but is wrong.
+
+![Stack strategy waterfall with par.B nested under par.A](docs/screenshots/1-stack.png)
+
+**2. Stack + `parentSpanIsAlwaysRootSpan`, the `@sentry/browser` default today:
+flattened (6/9).** Every span is a direct child of the root. Nothing is attributed to the
+wrong parent, but the nesting is gone.
+
+![Flattened waterfall with every span under the root](docs/screenshots/2-stack-flat.png)
+
+**3. AsyncContext.Variable: correct (9/9).** Each branch keeps its own context, so the
+tree matches the code.
+
+![AsyncContext waterfall with each child under its own branch](docs/screenshots/3-asynccontext.png)
+
 ## How the polyfill actually propagates
 
 Pure-JS AsyncContext polyfills propagate by patching `Promise.prototype.then`. A native
